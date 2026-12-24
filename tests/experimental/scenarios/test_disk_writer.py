@@ -9,6 +9,7 @@ import pyarrow.ipc
 import pytest
 
 from mesa.experimental.scenarios import disk_writer
+from mesa.experimental.scenarios.disk_store import DiskStore
 from mesa.experimental.scenarios.disk_writer import (
     DiskReference,
     DiskStreamWriter,
@@ -131,6 +132,59 @@ def test_unscheduled_output_schema_mismatch_between_empty_and_populated_frame(tm
     writer.to_reference(RunId(0, -1), {"results": empty})
     with pytest.raises(ValueError, match="schema"):
         writer.to_reference(RunId(1, -1), {"results": populated})
+
+
+@pytest.mark.parametrize("durability", ["flush", "fsync"])
+@pytest.mark.parametrize("value", [1.5, 3, "a", True, pd.Timestamp("2026-01-01")])
+@pytest.mark.parametrize("missing_first", [True, False])
+def test_missing_values_in_some_runs_keep_every_run(
+    tmp_path, value, missing_first, durability
+):
+    """A column that is None in some runs is stored for all runs, in any order (#5099)."""
+    values = [None, value, None, value] if missing_first else [value, None, value, None]
+    store = DiskStore(tmp_path, on_schema_conflict="raise")
+    session = f"missing-{tmp_path.name}"
+    writer = DiskStreamWriter(tmp_path, session=session, durability=durability)
+
+    for i, v in enumerate(values):
+        writer.to_reference(RunId(i, -1), {"results": pd.DataFrame({"value": [v]})})
+
+    table = store._read_one_output("results", session).sort_by("scenario_id")
+    assert table["scenario_id"].to_pylist() == [0, 1, 2, 3]
+    assert table["value"].to_pylist() == values
+
+
+def test_missing_values_in_different_columns(tmp_path):
+    """Each column gets its type from the first run that has a value for it."""
+    frames = [
+        pd.DataFrame({"a": [None], "b": [1]}),
+        pd.DataFrame({"a": ["x"], "b": [None]}),
+        pd.DataFrame({"a": [None], "b": [None]}),
+    ]
+    session = f"missing-{tmp_path.name}"
+    writer = DiskStreamWriter(tmp_path, session=session)
+
+    for i, frame in enumerate(frames):
+        writer.to_reference(RunId(i, -1), {"results": frame})
+
+    table = DiskStore(tmp_path)._read_one_output("results", session)
+    table = table.sort_by("scenario_id")
+    assert table["a"].to_pylist() == [None, "x", None]
+    assert table["b"].to_pylist() == [1, None, None]
+    # one file for the run before "a" had a type, and one for the others
+    assert len(list((tmp_path / "outputs" / "results").iterdir())) == 2
+
+
+def test_type_change_after_missing_values_still_fails(tmp_path):
+    """Two different types for a column are an error, also after a missing value."""
+    writer = DiskStreamWriter(tmp_path, session=f"missing-{tmp_path.name}")
+    for i, value in enumerate([None, 1.5]):
+        writer.to_reference(RunId(i, -1), {"results": pd.DataFrame({"value": [value]})})
+
+    with pytest.raises(ValueError, match="changed within this worker's"):
+        writer.to_reference(RunId(2, -1), {"results": pd.DataFrame({"value": ["a"]})})
+    with pytest.raises(ValueError, match="changed within this worker's"):
+        writer.to_reference(RunId(3, -1), {"results": pd.DataFrame({"other": [1.5]})})
 
 
 def test_explicit_schema_avoids_empty_vs_populated_mismatch(tmp_path):

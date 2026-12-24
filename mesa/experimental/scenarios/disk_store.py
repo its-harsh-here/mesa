@@ -70,6 +70,7 @@ from mesa.experimental.scenarios import store_metadata
 from mesa.experimental.scenarios.disk_writer import (
     DiskStreamWriter,
     _close_session_streams,
+    _merge_null_types,
     _validate_durability,
     _validate_schemas,
 )
@@ -148,7 +149,10 @@ class DiskStore:
                 a given worker — needed as soon as a run can return a zero-row
                 frame for that output, since an empty column's inferred type
                 does not reliably match the type inferred from a later non-empty
-                batch of the same output. An output's index is written as
+                batch of the same output. Not needed for a column that is
+                ``None`` in every row of some runs. Still needed for an integer
+                column that mixes numbers and ``None`` in one run, since pandas
+                turns those numbers into floats. An output's index is written as
                 columns unless it is an unnamed integer index, so declare its
                 levels in the schema too.
             on_schema_conflict: how the read path resolves outputs whose schemas
@@ -602,7 +606,9 @@ class DiskStore:
         """Concatenate worker tables, reconciling schema differences.
 
         Within a worker, schema is stable (enforced at write). Across workers, it
-        can differ (a column present in some runs, absent in others).
+        can differ (a column present in some runs, absent in others). A column
+        with only missing values in some files is not a difference: it takes the
+        type it has in the other files.
         ``promote_options="permissive"`` unifies by null-filling absent columns.
         Under ``on_schema_conflict="raise"``, any cross-worker difference is an
         error instead.
@@ -610,8 +616,14 @@ class DiskStore:
         if not tables:
             return pa.table({c: pa.array([], type=pa.int64()) for c in ID_COLUMNS})
 
-        first = tables[0].schema
-        conflict = any(not t.schema.equals(first) for t in tables[1:])
+        schema = tables[0].schema
+        conflict = False
+        for table in tables[1:]:
+            try:
+                schema = _merge_null_types(schema, table.schema)
+            except ValueError:
+                conflict = True
+                break
         if conflict and self.on_schema_conflict == "raise":
             raise ValueError(
                 f"cross-worker schema conflict for output {output_name!r} "

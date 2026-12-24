@@ -42,7 +42,8 @@ worker's file distinct along every axis that can collide:
 
 The same holds within a session. A stream can be closed while its writer is
 still in use: by ``_rotate_session`` when two stores write alternately in one
-process, or by ``DiskStore.close()``. Reopening the same file would truncate
+process, by ``DiskStore.close()``, or by ``_append`` when a column that was all
+missing so far gets a type. Reopening the same file would truncate
 it and lose the rows already committed there, so ``_open_stream`` mints a new
 uuid whenever the writer's current file already exists. A writer can therefore
 leave several files per output, which the reader handles like any other files
@@ -73,9 +74,12 @@ worker that was forked but never itself wrote anything before exiting.
 
 An output's schema is normally inferred from the first batch a worker writes
 for it — fine as long as every run's frame for that output infers the same
-Arrow types. A run that returns a zero-row frame breaks this: an empty
-column's inferred type doesn't reliably match the type inferred from a later
-non-empty batch of the same output, so whichever run happens to write first
+Arrow types. A column with only missing values infers as Arrow's null type,
+which says nothing about the column's real type. It is therefore compatible
+with any other type: the writer stores typed nulls, or starts a new file once
+the type is known (see ``_match_schema``). A zero-row frame can still break
+this: an empty column that does have a dtype may not match the type inferred
+from a later non-empty batch of the same output, so whichever run writes first
 fixes a schema the next run's batch may not satisfy (a spurious per-run
 WRITING failure). ``DiskStreamWriter``'s optional ``schemas`` parameter
 (normally supplied via ``DiskStore(schemas=...)``, which is the only
@@ -211,6 +215,24 @@ def _fsync_directory(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _merge_null_types(first: pa.Schema, second: pa.Schema) -> pa.Schema:
+    """Merge two schemas that differ only in columns of Arrow's null type.
+
+    A column with only missing values has the null type. It takes the type the
+    column has in the other schema.
+
+    Raises:
+        ValueError: if the schemas differ in any other way.
+    """
+    if first.names != second.names:
+        raise ValueError("schemas have different columns")
+    try:
+        # by default, only the null type is promoted to another type
+        return pa.unify_schemas([first, second])
+    except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+        raise ValueError(f"schemas have different column types: {e}") from e
 
 
 def _validate_schemas(schemas: dict[str, pa.Schema]) -> None:
@@ -545,10 +567,10 @@ class DiskStreamWriter:
             self._validate_name(name)
             batches[name] = self._to_batch(run_id, name, frame)
 
-        # schema stability is part of validation: check every output's schema
-        # against its fixed per-worker schema before writing any of them.
+        # schema stability is part of validation: match every output's batch
+        # to its fixed per-worker schema before writing any of them.
         for name, batch in batches.items():
-            self._check_schema(name, batch.schema)
+            batches[name] = self._match_schema(name, batch)
 
         # --- all validated; now write ---
         # A failure inside this loop can leave partially written output; that is
@@ -584,7 +606,7 @@ class DiskStreamWriter:
         None means no explicit schema was supplied for ``name``: pyarrow
         infers the batch's schema from the frame instead, and the first
         batch a worker writes for this output fixes it going forward
-        (existing ``_check_schema``/registry behavior, unchanged).
+        (see ``_match_schema``).
         """
         user_schema = self.schemas.get(name)
         if user_schema is None:
@@ -738,14 +760,20 @@ class DiskStreamWriter:
                 f"output {name!r} for {run_id} is not Arrow-convertible: {e}"
             ) from e
 
-    def _check_schema(self, name: str, schema: pa.Schema) -> None:
-        """Validate a batch's schema against this worker's fixed schema.
+    def _match_schema(self, name: str, batch: pa.RecordBatch) -> pa.RecordBatch:
+        """Match a batch to this worker's fixed schema.
 
         First write to an output fixes its schema; a later batch whose schema
-        differs fails the within-worker stability check. Cross-worker schema
-        deviation is not checked here — it is reconciled by the reader
-        (unify + null-fill + warn). A not-yet-opened output passes: its schema
-        is fixed when ``_append`` opens the stream.
+        differs fails the within-worker stability check. The exception is a
+        column with only missing values (Arrow's null type), on either side:
+
+        - if the batch's column is all missing, it gets the fixed type;
+        - if the column was all missing so far, the batch keeps its own type,
+          and ``_append`` starts a new file with it.
+
+        Cross-worker schema deviation is not checked here — it is reconciled by
+        the reader (unify + null-fill + warn). A not-yet-opened output passes:
+        its schema is fixed when ``_append`` opens the stream.
 
         For an output with an explicit user schema, every batch already
         carries that identical fixed schema (``_to_batch``/``_full_schema``
@@ -758,24 +786,42 @@ class DiskStreamWriter:
         be caught here instead of silently writing an inconsistent stream.
         """
         fixed = _SCHEMAS.get((self.session, name))
-        if fixed is not None and not schema.equals(fixed):
+        if fixed is None or batch.schema.equals(fixed):
+            return batch
+        try:
+            schema = _merge_null_types(fixed, batch.schema)
+        except ValueError as e:
             raise ValueError(
                 f"schema for output {name!r} changed within this worker's "
-                f"stream.\n expected: {fixed}\n got:      {schema}"
-            )
+                f"stream.\n expected: {fixed}\n got:      {batch.schema}"
+            ) from e
+        return pa.RecordBatch.from_arrays(
+            [
+                column
+                if column.type.equals(field.type)
+                else pa.nulls(len(column), field.type)
+                for column, field in zip(batch.columns, schema)
+            ],
+            schema=schema,
+        )
 
     def _append(self, name: str, batch: pa.RecordBatch) -> None:
         """Append one batch to this worker's stream for ``name``.
 
         Opens the stream lazily on first write, fixing the per-worker schema to
         this batch's schema. Schema stability was already checked in
-        ``_check_schema`` before any write in this run began.
+        ``_match_schema`` before any write in this run began. If the schema
+        still differs, this batch is the first with a value in a column that
+        was all missing so far. A stream can't change its schema, so the batch
+        goes to a new file.
 
         A write that fails can leave part of the batch in the file, after which
         the reader can't read any later batch from it. So the stream is closed
         and dropped, and the next run for this output opens a new file.
         """
         key = (self.session, name)
+        if key in _STREAMS and not batch.schema.equals(_SCHEMAS[key]):
+            _evict([key])
         if key not in _STREAMS:
             self._open_stream(name, batch.schema)
         try:

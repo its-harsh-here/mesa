@@ -601,6 +601,21 @@ def test_unify_no_conflict_when_worker_schemas_match(tmp_path):
     assert table.num_rows == 2
 
 
+def test_unify_all_missing_column_is_no_conflict(tmp_path):
+    """A column that is all missing in one worker's file takes the other file's type."""
+    store = DiskStore(tmp_path, on_schema_conflict="raise")
+    output_dir = store.store_dir / "outputs" / "results"
+
+    table_a = pa.table({"scenario_id": [0], "replication_id": [-1], "value": [None]})
+    table_b = pa.table({"scenario_id": [1], "replication_id": [-1], "value": [2.0]})
+    _write_worker_file(output_dir, "worker-s0-a.arrow", table_a)
+    _write_worker_file(output_dir, "worker-s0-b.arrow", table_b)
+
+    table = store._read_one_output("results", "s0")
+
+    assert table["value"].to_pylist() == [None, 2.0]
+
+
 # ============================================================
 # Real parallel execution: the schema corner case, fixed and unfixed
 # ============================================================
